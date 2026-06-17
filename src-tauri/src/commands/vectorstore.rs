@@ -51,16 +51,40 @@ const TABLE_V1: &str = "wiki_vectors";
 /// represented by multiple rows sharing the same `page_id`.
 const TABLE_V2: &str = "wiki_chunks_v2";
 
+/// True if `page_id` contains a character that is unsafe to interpolate
+/// into a LanceDB filter predicate or that signals a malformed id.
+///
+/// The delete filter is built as `page_id = '<id>'`, so a single quote
+/// could escape the string literal (SQL-injection footgun). Backslashes
+/// and control characters are rejected defensively.
+///
+/// Everything else — spaces, '+', '&', parentheses, CJK punctuation, etc.
+/// — is intentionally allowed. `page_id` MUST stay byte-for-byte equal to
+/// the on-disk filename stem, because that stem is the join key the search
+/// layer uses to map vector hits back to wiki files
+/// (`page_paths_by_stem`). Sanitizing here would silently break retrieval
+/// for any page whose filename contains a "fancy" character.
+fn page_id_has_disallowed_char(page_id: &str) -> bool {
+    page_id
+        .chars()
+        .any(|c| c == '\'' || c == '\\' || c.is_control())
+}
+
+/// Escape a `page_id` for safe interpolation into a LanceDB filter string
+/// literal. Single quotes are doubled per SQL string-literal rules. This
+/// is belt-and-suspenders alongside `page_id_has_disallowed_char` (which
+/// already rejects quotes) so the filter stays injection-safe even if the
+/// validation contract ever loosens.
+fn escape_filter_literal(page_id: &str) -> String {
+    page_id.replace('\'', "''")
+}
+
 /// Validate page_id to prevent filter injection
 fn validate_page_id(page_id: &str) -> Result<(), String> {
     if page_id.is_empty() || page_id.len() > 256 {
         return Err("Invalid page_id: empty or too long".to_string());
     }
-    // Only allow alphanumeric, hyphens, underscores, dots
-    if !page_id
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')
-    {
+    if page_id_has_disallowed_char(page_id) {
         return Err(format!(
             "Invalid page_id: contains disallowed characters: {}",
             page_id
@@ -131,7 +155,10 @@ pub async fn vector_upsert(
                 .map_err(|e| format!("Open table error: {e}"))?;
 
             // Delete existing entry then add new one
-            if let Err(e) = table.delete(&format!("page_id = '{}'", page_id)).await {
+            if let Err(e) = table
+                .delete(&format!("page_id = '{}'", escape_filter_literal(&page_id)))
+                .await
+            {
                 eprintln!(
                     "[vectorstore] Warning: delete before upsert failed for '{}': {}",
                     page_id, e
@@ -252,7 +279,7 @@ pub async fn vector_delete(project_path: String, page_id: String) -> Result<(), 
             .map_err(|e| format!("Open table error: {e}"))?;
 
         table
-            .delete(&format!("page_id = '{}'", page_id))
+            .delete(&format!("page_id = '{}'", escape_filter_literal(&page_id)))
             .await
             .map_err(|e| format!("Delete error: {e}"))?;
 
@@ -330,10 +357,7 @@ fn validate_page_id_for_v2(page_id: &str) -> Result<(), String> {
     if page_id.is_empty() || page_id.len() > 256 {
         return Err("Invalid page_id: empty or too long".to_string());
     }
-    if !page_id
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')
-    {
+    if page_id_has_disallowed_char(page_id) {
         return Err(format!(
             "Invalid page_id: contains disallowed characters: {}",
             page_id
@@ -461,7 +485,7 @@ pub async fn vector_upsert_chunks(
                 .map_err(|e| format!("Open table error: {e}"))?;
 
             table
-                .delete(&format!("page_id = '{}'", page_id))
+                .delete(&format!("page_id = '{}'", escape_filter_literal(&page_id)))
                 .await
                 .map_err(|e| {
                     format!(
@@ -606,7 +630,7 @@ pub async fn vector_delete_page(project_path: String, page_id: String) -> Result
             .map_err(|e| format!("Open table error: {e}"))?;
 
         table
-            .delete(&format!("page_id = '{}'", page_id))
+            .delete(&format!("page_id = '{}'", escape_filter_literal(&page_id)))
             .await
             .map_err(|e| format!("Delete error: {e}"))?;
 
@@ -1007,6 +1031,34 @@ mod tests_v2 {
         // Quote would be a SQL-injection footgun for the delete filter.
         let result = vector_upsert_chunks(pp, "bad'; DROP".into(), make_chunks("x", 1, 16)).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn page_id_validation_blocks_only_injection_chars() {
+        // Single quote / backslash / control chars are the only things rejected.
+        assert!(page_id_has_disallowed_char("bad'; DROP"));
+        assert!(page_id_has_disallowed_char("back\\slash"));
+        assert!(page_id_has_disallowed_char("ctrl\nchar"));
+
+        // Real-world filenames with "fancy" chars MUST be accepted, because
+        // page_id has to stay equal to the on-disk filename stem.
+        assert!(!page_id_has_disallowed_char("tce-doc-1+N-pattern"));
+        assert!(!page_id_has_disallowed_char("P17-955710247-TCE共享盘+Oracle RAC最佳实践"));
+        assert!(!page_id_has_disallowed_char("15.1 云防火墙介绍和招标参数"));
+        assert!(!page_id_has_disallowed_char("自研产品的能力&项目需求"));
+        assert!(!page_id_has_disallowed_char("FAQ：API如何跳转到正确的锚点"));
+
+        // Both validators agree.
+        assert!(validate_page_id("tce-doc-1+N-pattern").is_ok());
+        assert!(validate_page_id_for_v2("tce-doc-1+N-pattern").is_ok());
+        assert!(validate_page_id_for_v2("bad'; DROP").is_err());
+    }
+
+    #[test]
+    fn filter_literal_escapes_single_quotes() {
+        assert_eq!(escape_filter_literal("plain-id"), "plain-id");
+        assert_eq!(escape_filter_literal("o'brien"), "o''brien");
+        assert_eq!(escape_filter_literal("a'b'c"), "a''b''c");
     }
 
     #[tokio::test]
